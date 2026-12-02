@@ -1,18 +1,22 @@
-"""Manage alert subscribers from the command line (until sign-in exists).
+"""Manage alert subscribers from the command line.
 
+    python -m fledge.subscribers invite EMAIL
     python -m fledge.subscribers add EMAIL [--companies stripe,figma]
                                            [--include-advanced-degrees]
                                            [--exclude-unclear-location]
     python -m fledge.subscribers list
     python -m fledge.subscribers remove EMAIL
 
-Only add people who asked for alerts. `remove` hard-deletes the subscriber and
-their queued alerts (DECISIONS.md: deletion is immediate and complete).
+`invite` lets an address sign in on the website (beta is invite-only); their
+alerts start once they pass the age question. `add` starts alerts right away,
+so only use it for people who asked. `remove` hard-deletes the subscriber and
+everything of theirs (DECISIONS.md: deletion is immediate and complete).
 """
 
 import argparse
 import re
 import sys
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
 from sqlalchemy import Connection, create_engine, delete, func, select
@@ -44,22 +48,46 @@ def normalize_email(raw: str) -> str:
     return email
 
 
+def board_ids_for(conn: Connection, tokens: Sequence[str]) -> dict[str, int]:
+    """Board ids for active companies, by token. Raises SubscriberError for unknown ones."""
+    b = db.boards
+    rows = conn.execute(select(b.c.token, b.c.id).where(b.c.token.in_(tokens), b.c.active))
+    board_ids = {row.token: row.id for row in rows}
+    unknown = sorted(set(tokens) - board_ids.keys())
+    if unknown:
+        raise SubscriberError(
+            f"unknown or inactive companies: {', '.join(unknown)} "
+            "(use board tokens from data/companies.csv, e.g. stripe)"
+        )
+    return board_ids
+
+
+def set_companies(conn: Connection, subscriber_id: int, board_ids: Iterable[int]) -> None:
+    """Replace a subscriber's chosen companies."""
+    sb = db.subscriber_boards
+    conn.execute(delete(sb).where(sb.c.subscriber_id == subscriber_id))
+    rows = [{"subscriber_id": subscriber_id, "board_id": bid} for bid in board_ids]
+    if rows:
+        conn.execute(pg_insert(sb).values(rows))
+
+
+def invite(conn: Connection, raw_email: str) -> bool:
+    """Allow an address to sign in. Alerts stay off until the age question is passed.
+    Returns False if the address is already a subscriber (nothing changes)."""
+    email = normalize_email(raw_email)
+    inserted = conn.execute(
+        pg_insert(db.subscribers)
+        .values(email=email, alerts_on=False)
+        .on_conflict_do_nothing()
+        .returning(db.subscribers.c.id)
+    )
+    return inserted.first() is not None
+
+
 def add_subscriber(conn: Connection, sub: SubscriberInput) -> int:
     """Create the subscriber, or replace an existing one's settings. Returns its id."""
     email = normalize_email(sub.email)
-    b = db.boards
-    board_ids: dict[str, int] = {}
-    if sub.companies:
-        rows = conn.execute(
-            select(b.c.token, b.c.id).where(b.c.token.in_(sub.companies), b.c.active)
-        )
-        board_ids = {row.token: row.id for row in rows}
-        unknown = sorted(set(sub.companies) - board_ids.keys())
-        if unknown:
-            raise SubscriberError(
-                f"unknown or inactive companies: {', '.join(unknown)} "
-                "(use board tokens from data/companies.csv, e.g. stripe)"
-            )
+    board_ids = board_ids_for(conn, sub.companies) if sub.companies else {}
 
     values = {
         "email": email,
@@ -75,15 +103,7 @@ def add_subscriber(conn: Connection, sub: SubscriberInput) -> int:
         ).returning(db.subscribers.c.id)
     )
     assert subscriber_id is not None
-
-    sb = db.subscriber_boards
-    conn.execute(delete(sb).where(sb.c.subscriber_id == subscriber_id))
-    if board_ids:
-        conn.execute(
-            pg_insert(sb).values(
-                [{"subscriber_id": subscriber_id, "board_id": bid} for bid in board_ids.values()]
-            )
-        )
+    set_companies(conn, subscriber_id, board_ids.values())
     return int(subscriber_id)
 
 
@@ -119,6 +139,10 @@ def list_lines(conn: Connection) -> list[str]:
     for r in rows:
         scope = "all companies" if r.all_companies else (r.companies or "(none)")
         flags = []
+        if not r.age_ok:
+            flags.append("age not checked")
+        if not r.alerts_on:
+            flags.append("alerts off")
         if not r.hide_advanced_degrees:
             flags.append("incl. PhD/Master's")
         if not r.include_unclear_location:
@@ -138,6 +162,8 @@ def list_lines(conn: Connection) -> list[str]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Manage Fledge alert subscribers.")
     sub = parser.add_subparsers(dest="command", required=True)
+    invite_cmd = sub.add_parser("invite", help="let an address sign in on the website")
+    invite_cmd.add_argument("email")
     add = sub.add_parser("add", help="add a subscriber (or update one)")
     add.add_argument("email")
     add.add_argument("--companies", default="", help="comma-separated board tokens; default all")
@@ -151,7 +177,9 @@ def main(argv: list[str] | None = None) -> int:
     engine = create_engine(config.database_url())
     try:
         with engine.begin() as conn:
-            if args.command == "add":
+            if args.command == "invite":
+                print("invited" if invite(conn, args.email) else "already a subscriber")
+            elif args.command == "add":
                 tokens = tuple(t.strip().lower() for t in args.companies.split(",") if t.strip())
                 subscriber_id = add_subscriber(
                     conn,

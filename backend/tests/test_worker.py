@@ -2,6 +2,7 @@
 and a fake clock, so no test ever sleeps."""
 
 import asyncio
+import contextlib
 import json
 import random
 from collections.abc import Callable
@@ -60,6 +61,10 @@ class Harness:
         self.in_flight = 0
         self.max_seen_in_flight = 0
         self.max_in_flight = max_in_flight
+        # Concurrency test only: hold each response until every slot is busy, so
+        # "reached the cap" doesn't depend on how fast this machine starts checks.
+        self.wait_for_full_slots = False
+        self.slots_full: asyncio.Event | None = None
         with engine.begin() as conn:
             sync_companies(conn, companies, T0, random.Random(0))
         self.make_all_due()
@@ -73,7 +78,14 @@ class Harness:
         self.in_flight += 1
         self.max_seen_in_flight = max(self.max_seen_in_flight, self.in_flight)
         try:
-            await asyncio.sleep(0.05)  # slow enough that all slots overlap
+            if self.wait_for_full_slots and self.slots_full is not None:
+                if self.in_flight >= self.max_in_flight:
+                    self.slots_full.set()
+                # If the worker never fills every slot, give up after 1 s and
+                # let the assertion fail.
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self.slots_full.wait(), timeout=1)
+            await asyncio.sleep(0.05)
             reply = self.replies[token]
             if isinstance(reply, Exception):
                 raise reply
@@ -83,6 +95,7 @@ class Harness:
 
     def run(self, worker: Worker | None = None) -> list[Outcome]:
         async def go() -> list[Outcome]:
+            self.slots_full = asyncio.Event()  # an Event belongs to one event loop
             transport = httpx.MockTransport(self._handler)
             async with httpx.AsyncClient(transport=transport) as client:
                 w = worker or self.worker(client)
@@ -142,6 +155,7 @@ def test_next_check_follows_the_tier(engine: Engine) -> None:
 
 def test_never_more_than_the_cap_in_flight(engine: Engine) -> None:
     h = Harness(engine, [company(f"co{i}") for i in range(25)], max_in_flight=10)
+    h.wait_for_full_slots = True
     outcomes = h.run()
     assert len(outcomes) == 25
     assert h.max_seen_in_flight == 10  # reached the cap, never exceeded it

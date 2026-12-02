@@ -52,3 +52,9 @@ def database_url() -> str:
 
 def test_database_url() -> str:
     return setting("TEST_DATABASE_URL")
+
+
+def public_base_url() -> str:
+    """Where people reach Fledge, e.g. https://fledge.example. Used in email links
+    and to check the Origin header. No trailing slash."""
+    return optional_setting("PUBLIC_BASE_URL", "http://localhost:8000").rstrip("/")

@@ -21,6 +21,7 @@ from fledge.subscribers import (
     SubscriberError,
     SubscriberInput,
     add_subscriber,
+    invite,
     list_lines,
     remove_subscriber,
 )
@@ -100,6 +101,7 @@ def pending(
         "url": "https://boards.greenhouse.io/acme/jobs/1",
         "first_published": T0 - 8 * MIN,
         "first_seen_at": T0,
+        "unsubscribe_token": f"tok{subscriber_id}",
     }
     fields.update(kw)
     return PendingAlert(**fields)
@@ -129,7 +131,9 @@ def test_everything_waiting_for_a_subscriber_goes_out_as_one_email() -> None:
 
 
 def message_for(*alerts_: PendingAlert) -> EmailMessage:
-    return build_message(Batch(1, "s1@example.com", alerts_), "alerts@fledge.test")
+    return build_message(
+        Batch(1, "s1@example.com", alerts_, "tok1"), "alerts@fledge.test", "https://fledge.test"
+    )
 
 
 def parts(message: EmailMessage) -> tuple[str, str]:
@@ -143,7 +147,10 @@ def test_single_alert_email() -> None:
     message = message_for(pending(1, company="Stripe", title="Data Engineer Intern"))
     assert message["Subject"] == "New: Data Engineer Intern at Stripe"
     assert message["From"] == "Fledge <alerts@fledge.test>"
-    assert message["List-Unsubscribe"] == "<mailto:alerts@fledge.test?subject=STOP>"
+    assert message["List-Unsubscribe"] == (
+        "<https://fledge.test/api/unsubscribe/tok1>, <mailto:alerts@fledge.test?subject=STOP>"
+    )
+    assert message["List-Unsubscribe-Post"] == "List-Unsubscribe=One-Click"
     text, html = parts(message)
     assert "Seen 8 min after it was published" in text
     assert "https://boards.greenhouse.io/acme/jobs/1" in text
@@ -231,6 +238,22 @@ def test_add_update_list_and_remove_subscribers(engine: Engine) -> None:
         assert list_lines(conn) == ["no subscribers yet"]
 
 
+def test_invited_and_unsubscribed_people_get_nothing_queued(engine: Engine) -> None:
+    with engine.begin() as conn:
+        acme = make_board(conn)
+        add_subscriber(conn, SubscriberInput("on@example.com"))
+        off = add_subscriber(conn, SubscriberInput("off@example.com"))
+        conn.execute(
+            update(db.subscribers).where(db.subscribers.c.id == off).values(alerts_on=False)
+        )
+        assert invite(conn, "invited@example.com")
+        assert not invite(conn, "ON@example.com")  # already a subscriber: unchanged
+        make_posting(conn, acme, posting("1"))
+        assert alerts.queue_alerts(conn, acme, [drop(posting("1"))], T0) == 1
+        lines = list_lines(conn)
+    assert "alerts off" in lines[1] and "age not checked" in lines[2]
+
+
 def test_queue_matches_filters_and_never_duplicates(engine: Engine) -> None:
     with engine.begin() as conn:
         acme = make_board(conn)
@@ -306,7 +329,9 @@ def setup(engine: Engine) -> tuple[Sender, FakeMailer, Clock, list[str], Any]:
             make_posting(conn, board_id, p)
             alerts.queue_alerts(conn, board_id, [drop(p)], clock.now)
 
-    sender = Sender(engine, mailer, "alerts@fledge.test", clock=clock, out=lines.append)
+    sender = Sender(
+        engine, mailer, "alerts@fledge.test", "https://fledge.test", clock=clock, out=lines.append
+    )
     return sender, mailer, clock, lines, new_role
 
 
