@@ -87,6 +87,28 @@ Settled choices for Fledge and why we made them. Add a dated entry when a decisi
 | Email format | Plain text + simple HTML in one message; no tracking pixels or link tracking | Readable everywhere; respects privacy |
 | Testing | Mailpit (fake mail server with a web inbox) in docker compose for development and tests; one live Gmail test to the founder's own address | Proves real, valid emails without spamming anyone |
 
+## 2026-11-27: Sign-up and web app
+
+| Area | Decision | Reason |
+|---|---|---|
+| PR split | (1) Backend API: magic-link sign-in, sessions, one-click unsubscribe, settings endpoints. (2) React UI. (3) Google sign-in | Each PR stays reviewable; the unsubscribe launch blocker is cleared first; Google needs an OAuth client the founder creates |
+| Hosting (**changes 2026-11-15**) | FastAPI serves the built React files from the same address as the API, behind one Caddy. No separate static host | Two addresses make the login cookie a third-party cookie, which browsers increasingly block |
+| Sessions | Random token in an `HttpOnly`, `Secure`, `SameSite=Lax` cookie; only its hash is stored in Postgres; 30-day lifetime | Page scripts can't read it; sessions can be revoked (e.g. on account deletion) |
+| Magic link | The link opens a page with a "Sign in" button that completes sign-in; opening the link alone does nothing | Email security scanners open links and would use up a one-time link |
+| Magic-link tokens | Python's `secrets` + `hashlib` (standard library); single-use, 15-minute expiry, only the hash stored. Authlib arrives with Google sign-in | Tested standard-library crypto, small enough to explain line by line; Authlib doesn't cover magic links |
+| Abuse limits | Per email address: 3 links/hour. Per IP: 10/hour. All sign-in emails: 150/day. Counts kept in Postgres | Protects strangers' inboxes and keeps most of Gmail's ~500/day for alerts |
+| Beta access | Invite only: `subscribers invite EMAIL` adds an address to the allowlist | Recruiting 10 users; protects the quota; no public launch needed |
+| Unsubscribe | Turns email alerts off and keeps the account; the confirmation page offers undo and "Delete my account". Emails carry RFC 8058 one-click headers (`List-Unsubscribe` + `List-Unsubscribe-Post`) | Scanners can trigger the link, so the action must be undoable; deletion stays deliberate |
+| Age gate | Neutral birth-year dropdown on first sign-in. Under 13: block, delete the pending invite and login tokens, set a cookie that prevents retrying with another year. Store only `age_ok = true` | Follows the FTC's COPPA guidance for neutral age screens |
+| Unsubscribe link | A random per-subscriber token stored on the subscriber row and included in the link. Replaced if a link leaks | No secret key to manage; revocable; the worst a stolen token does is turn alerts off (undoable) |
+| CSRF | `SameSite=Lax` cookie + every state-changing request must send an `Origin` header matching `PUBLIC_BASE_URL` + JSON-only bodies. Exception: the RFC 8058 one-click unsubscribe POST, which carries no cookie and is authorized by its token | Blocks cross-site requests in modern browsers without extra token plumbing |
+| Uninvited sign-in requests | Always reply "If this address is invited, a link is on its way"; send nothing to uninvited addresses | No account enumeration (checking whether someone uses Fledge) |
+| Rate-limit data | Store a hash of the IP, never the raw IP; delete counts after 1 day | Limits still work with less personal data |
+| Account deletion | After a confirmation step, delete immediately: subscriber, sessions, login tokens, chosen companies, outbox rows; clear the cookie. No goodbye email | Matches the hard-delete promise; the confirmation step guards against accidents |
+| Settings API (PR 1) | Alerts on/off, all companies or a chosen list, hide PhD/Master's-only roles, include unclear locations, plus the list of companies to pick from. No postings feed yet | What sign-up needs; a feed is a separate feature |
+| Existing subscribers | They are already accounts (same table); answer the age question on first sign-in; their alerts keep working meanwhile | Nothing breaks; no one redoes sign-up |
+| Dependencies | Approved: `fastapi`, `uvicorn`. Tests use FastAPI's TestClient (built on httpx, which is already installed). Frontend packages are approved separately in PR 2 | Nothing installed can serve web requests |
+
 ## Open items
 - [x] Install Python 3.13 and Docker Desktop (2026-11-15). Docker Desktop must be opened once to start its engine.
 - [x] Enable the Windows "Virtual Machine Platform" feature so Docker's engine can start (done 2026-11-17).
@@ -95,5 +117,7 @@ Settled choices for Fledge and why we made them. Add a dated entry when a decisi
 - [x] Pick an email provider after checking current free-tier limits (2026-11-24: Gmail SMTP for beta, Resend/Brevo + domain at launch).
 - [x] Create the dedicated Fledge Gmail account, turn on 2-Step Verification, create an app password and put it in `.env` (founder; first real alert delivered to the inbox 2026-11-26). Still to check: delivery to a different address.
 - [ ] **Launch blocker:** one-click unsubscribe link in every email (needs the web API).
+- [ ] At deploy: uvicorn must trust Caddy's `X-Forwarded-For` (`--forwarded-allow-ips` set to Caddy's address), or every visitor shares Caddy's IP and the per-IP sign-in limit blocks everyone.
+- [ ] Decide on the age-gate boundary year: we ask birth year only, so someone born `this year − 13` is treated as too young (they may still be 12). Asking the month for that one year would let them in.
 - [ ] Create the Oracle Cloud account (founder; needs a card for identity verification).
 - [ ] Domain decision at launch prep.

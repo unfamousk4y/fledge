@@ -225,7 +225,9 @@ class Worker:
 
 async def run_forever(engine: Engine, out: Callable[[str], None] = print) -> None:
     with worker_lock(engine):
-        sender = alerts.Sender(engine, mailer_from_settings(), sender_address(), out=out)
+        sender = alerts.Sender(
+            engine, mailer_from_settings(), sender_address(), config.public_base_url(), out=out
+        )
         await asyncio.gather(_crawl_forever(engine, out, sender.wake.set), sender.run_forever())
 
 

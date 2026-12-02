@@ -29,7 +29,7 @@ from html import escape
 from sqlalchemy import Connection, Engine, func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
-from fledge import db
+from fledge import config, db
 from fledge.classify import DegreeTag, degree_tag, is_us
 from fledge.crawler import Drop
 from fledge.mailer import Mailer, MailerAuthError, mailer_from_settings, sender_address
@@ -91,7 +91,8 @@ def queue_alerts(conn: Connection, board_id: int, drops: Sequence[Drop], now: da
             row.hide_advanced_degrees,
             row.include_unclear_location,
         )
-        for row in conn.execute(select(s))
+        # Invited-but-not-yet-age-checked and unsubscribed people get nothing.
+        for row in conn.execute(select(s).where(s.c.alerts_on))
     }
     # (A query result has a keys() method, so dict(result) would misread it as
     # a mapping; build the dict explicitly.)
@@ -144,6 +145,7 @@ class PendingAlert:
     url: str
     first_published: datetime | None
     first_seen_at: datetime
+    unsubscribe_token: str
 
 
 @dataclass(frozen=True)
@@ -153,6 +155,7 @@ class Batch:
     subscriber_id: int
     email: str
     alerts: tuple[PendingAlert, ...]
+    unsubscribe_token: str
 
 
 @dataclass(frozen=True)
@@ -172,7 +175,8 @@ def plan_batches(pending: Sequence[PendingAlert], now: datetime) -> tuple[list[B
         last = alerts[0].last_emailed_at
         if last is None or now - last >= GROUP_WINDOW:
             ordered = tuple(sorted(alerts, key=lambda a: (a.created_at, a.outbox_id)))
-            batches.append(Batch(subscriber_id, alerts[0].email, ordered))
+            first = alerts[0]
+            batches.append(Batch(subscriber_id, first.email, ordered, first.unsubscribe_token))
         else:
             holds.append(Hold(tuple(a.outbox_id for a in alerts), last + GROUP_WINDOW))
     return batches, holds
@@ -226,7 +230,11 @@ FOOTER = (
 )
 
 
-def build_message(batch: Batch, sender: str) -> EmailMessage:
+def unsubscribe_url(base_url: str, token: str) -> str:
+    return f"{base_url}/api/unsubscribe/{token}"
+
+
+def build_message(batch: Batch, sender: str, base_url: str) -> EmailMessage:
     text_parts, html_parts = [], []
     for a in batch.alerts:
         details = " · ".join([a.location or "Location not listed", *_tags(a)])
@@ -248,8 +256,13 @@ def build_message(batch: Batch, sender: str) -> EmailMessage:
     message["From"] = f"Fledge <{sender}>"
     message["To"] = batch.email
     message["Message-ID"] = make_msgid(domain=sender.rsplit("@", 1)[-1])
-    # Gives Gmail/Outlook their own "Unsubscribe" button, no web server needed.
-    message["List-Unsubscribe"] = f"<mailto:{sender}?subject=STOP>"
+    # Gives Gmail/Outlook their own "Unsubscribe" button. With the -Post header
+    # (RFC 8058) the mail provider POSTs to our URL in one click; the mailto
+    # stays as a fallback for clients that don't support one-click.
+    message["List-Unsubscribe"] = (
+        f"<{unsubscribe_url(base_url, batch.unsubscribe_token)}>, <mailto:{sender}?subject=STOP>"
+    )
+    message["List-Unsubscribe-Post"] = "List-Unsubscribe=One-Click"
     message.set_content("\n\n".join(text_parts) + f"\n\n--\n{FOOTER}\n")
     message.add_alternative(
         "<!doctype html><html><body>"
@@ -280,6 +293,7 @@ def load_due(conn: Connection, now: datetime) -> list[PendingAlert]:
             p.c.url,
             p.c.first_published,
             p.c.first_seen_at,
+            s.c.unsubscribe_token,
         )
         .join(s, s.c.id == o.c.subscriber_id)
         .join(p, p.c.id == o.c.posting_id)
@@ -356,12 +370,14 @@ class Sender:
         engine: Engine,
         mailer: Mailer,
         sender: str,
+        base_url: str,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         out: Callable[[str], None] = print,
     ) -> None:
         self.engine = engine
         self.mailer = mailer
         self.sender = sender
+        self.base_url = base_url
         self.clock = clock
         self.out = out
         self.wake = asyncio.Event()  # set by the worker right after it queues alerts
@@ -383,7 +399,7 @@ class Sender:
 
         sent = 0
         for batch in batches:
-            message = build_message(batch, self.sender)
+            message = build_message(batch, self.sender, self.base_url)
             try:
                 await asyncio.to_thread(self.mailer.send, message)
             except MailerAuthError as exc:
@@ -438,8 +454,9 @@ def sample_batch(to: str, now: datetime) -> Batch:
         url="https://github.com/unfamousk4y/fledge",
         first_published=now - timedelta(minutes=4),
         first_seen_at=now,
+        unsubscribe_token="sample",
     )
-    return Batch(0, to, (alert,))
+    return Batch(0, to, (alert,), "sample")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -449,7 +466,9 @@ def main(argv: list[str] | None = None) -> int:
     test.add_argument("to", help="recipient address (send only to yourself)")
     args = parser.parse_args(argv)
 
-    message = build_message(sample_batch(args.to, datetime.now(UTC)), sender_address())
+    message = build_message(
+        sample_batch(args.to, datetime.now(UTC)), sender_address(), config.public_base_url()
+    )
     try:
         mailer_from_settings().send(message)
     except MailerAuthError as exc:

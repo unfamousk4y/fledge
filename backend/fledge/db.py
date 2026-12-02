@@ -25,6 +25,7 @@ from sqlalchemy import (
     Identity,
     Index,
     Integer,
+    LargeBinary,
     MetaData,
     Table,
     Text,
@@ -160,7 +161,19 @@ subscribers = Table(
     Column("include_unclear_location", Boolean, nullable=False, server_default=true()),
     _tz("last_emailed_at"),  # for burst grouping
     Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    # Accounts (migration 0004). An invite starts with alerts off; passing the
+    # age question turns them on. Unsubscribing turns them off again.
+    Column("alerts_on", Boolean, nullable=False, server_default=true()),
+    Column("age_ok", Boolean, nullable=False, server_default=false()),
+    # Goes in every alert email's unsubscribe link. Random, not secret-derived.
+    Column(
+        "unsubscribe_token",
+        Text,
+        nullable=False,
+        server_default=text("gen_random_uuid()::text"),
+    ),
     UniqueConstraint("email"),
+    UniqueConstraint("unsubscribe_token"),
     CheckConstraint("email = lower(email)", name="email_lowercase"),
 )
 
@@ -197,6 +210,55 @@ outbox = Table(
     CheckConstraint(_one_of("status", OUTBOX_STATUSES), name="status_valid"),
     CheckConstraint("(status = 'sent') = (sent_at IS NOT NULL)", name="sent_at"),
     Index(None, "status", "next_attempt_at"),  # "what's due to send?"
+)
+
+# --- Accounts (migration 0004) -------------------------------------------------
+# Tokens are never stored, only their SHA-256 hash (see auth.py): a copy of the
+# database can't be used to sign in as anyone.
+
+
+def _subscriber_ref(nullable: bool = False) -> Column[int]:
+    return Column(
+        "subscriber_id",
+        ForeignKey("subscribers.id", ondelete="CASCADE"),
+        nullable=nullable,
+    )
+
+
+login_tokens = Table(
+    "login_tokens",
+    metadata,
+    Column("id", BigInteger, Identity(), primary_key=True),
+    _subscriber_ref(),
+    Column("token_hash", LargeBinary, nullable=False),
+    _tz("created_at", nullable=False),
+    _tz("expires_at", nullable=False),
+    _tz("used_at"),  # single use: set when the link is used
+    UniqueConstraint("token_hash"),
+)
+
+sessions = Table(
+    "sessions",
+    metadata,
+    Column("id", BigInteger, Identity(), primary_key=True),
+    _subscriber_ref(),
+    Column("token_hash", LargeBinary, nullable=False),
+    _tz("created_at", nullable=False),
+    _tz("expires_at", nullable=False),
+    UniqueConstraint("token_hash"),
+)
+
+# One row per "email me a sign-in link" request, for rate limits. Kept 1 day.
+# ip_hash is keyed (see auth.py), so the raw IP can't be recovered from it.
+signin_requests = Table(
+    "signin_requests",
+    metadata,
+    Column("id", BigInteger, Identity(), primary_key=True),
+    _tz("at", nullable=False),
+    Column("ip_hash", LargeBinary, nullable=False),
+    _subscriber_ref(nullable=True),  # NULL: the address isn't invited
+    Column("emailed", Boolean, nullable=False),
+    Index(None, "at"),
 )
 
 # --- Single-worker lock --------------------------------------------------------

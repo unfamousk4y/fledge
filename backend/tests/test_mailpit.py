@@ -9,13 +9,15 @@ from typing import Any
 
 import httpx
 import pytest
+from fastapi.testclient import TestClient
 from sqlalchemy import Engine, update
 
 from fledge import config, db
 from fledge.alerts import Batch, Sender, build_message, sample_batch
 from fledge.companies import Company, sync_companies
 from fledge.mailer import MailerAuthError, SmtpMailer
-from fledge.subscribers import SubscriberInput, add_subscriber
+from fledge.subscribers import SubscriberInput, add_subscriber, invite
+from fledge.web import create_app
 from fledge.worker import Worker
 
 T0 = datetime(2026, 8, 3, 18, 0, tzinfo=UTC)
@@ -42,16 +44,18 @@ def headers(api: str, message_id: str) -> dict[str, list[str]]:
 
 def test_sample_email_arrives_with_text_html_and_unsubscribe(mailpit: str) -> None:
     batch: Batch = sample_batch("you@example.com", T0)
-    local_mailer().send(build_message(batch, "alerts@fledge.test"))
+    local_mailer().send(build_message(batch, "alerts@fledge.test", "https://fledge.test"))
 
     [message] = inbox(mailpit)
     assert message["Subject"] == "New: [Test] Software Engineer Intern at Fledge"
     assert message["To"][0]["Address"] == "you@example.com"
     assert "Seen 4 min after it was published" in message["Text"]
     assert '<a href="https://github.com/unfamousk4y/fledge">' in message["HTML"]
-    assert headers(mailpit, message["ID"])["List-Unsubscribe"] == [
-        "<mailto:alerts@fledge.test?subject=STOP>"
+    sent_headers = headers(mailpit, message["ID"])
+    assert sent_headers["List-Unsubscribe"] == [
+        "<https://fledge.test/api/unsubscribe/sample>, <mailto:alerts@fledge.test?subject=STOP>"
     ]
+    assert sent_headers["List-Unsubscribe-Post"] == ["List-Unsubscribe=One-Click"]
 
 
 def test_new_posting_on_the_board_becomes_an_email(engine: Engine, mailpit: str) -> None:
@@ -72,7 +76,14 @@ def test_new_posting_on_the_board_becomes_an_email(engine: Engine, mailpit: str)
         sync_companies(conn, [Company("Acme", "greenhouse", "acme", True)], T0, random.Random(0))
         add_subscriber(conn, SubscriberInput("you@example.com"))
 
-    sender = Sender(engine, local_mailer(), "alerts@fledge.test", clock=lambda: T0, out=print)
+    sender = Sender(
+        engine,
+        local_mailer(),
+        "alerts@fledge.test",
+        "https://fledge.test",
+        clock=lambda: T0,
+        out=print,
+    )
     woken: list[bool] = []
 
     async def go() -> int:
@@ -112,5 +123,26 @@ def test_setting_a_username_for_mailpit_gives_a_clear_error(mailpit: str) -> Non
     # in .env must produce a clear message, not a vague failure.
     with_login = SmtpMailer("127.0.0.1", 1025, "someone@example.com", "x", starttls=False)
     with pytest.raises(MailerAuthError, match="leave SMTP_USERNAME"):
-        with_login.send(build_message(sample_batch("you@example.com", T0), "alerts@fledge.test"))
+        with_login.send(
+            build_message(
+                sample_batch("you@example.com", T0), "alerts@fledge.test", "https://fledge.test"
+            )
+        )
     assert inbox(mailpit) == []
+
+
+def test_sign_in_email_arrives_through_the_api(engine: Engine, mailpit: str) -> None:
+    with engine.begin() as conn:
+        invite(conn, "you@example.com")
+    app = create_app(engine, local_mailer(), "alerts@fledge.test", "https://fledge.test")
+    client = TestClient(
+        app, base_url="https://fledge.test", headers={"Origin": "https://fledge.test"}
+    )
+    reply = client.post("/api/auth/request-link", json={"email": "you@example.com"})
+    assert reply.status_code == 202
+
+    [message] = inbox(mailpit)
+    assert message["Subject"] == "Your Fledge sign-in link"
+    assert message["To"][0]["Address"] == "you@example.com"
+    assert "https://fledge.test/sign-in#token=" in message["Text"]
+    assert '<a href="https://fledge.test/sign-in#token=' in message["HTML"]
