@@ -10,6 +10,7 @@ import random
 import re
 from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -471,3 +472,60 @@ def test_delete_account_removes_everything(site: Site) -> None:
     ):
         assert site.count(table) == 0, table.name
     assert site.client.get("/api/me").status_code == 401
+
+
+def test_opening_the_one_click_link_shows_the_page_and_changes_nothing(site: Site) -> None:
+    site.signed_in()
+    token = site.subscriber().unsubscribe_token
+    reply = site.client.get(f"/api/unsubscribe/{token}", follow_redirects=False)
+    assert reply.status_code == 303
+    assert reply.headers["location"] == f"{SITE}/unsubscribe#token={token}"
+    assert site.subscriber().alerts_on is True
+
+    odd = site.client.get("/api/unsubscribe/a%26b%23c", follow_redirects=False)
+    assert odd.headers["location"] == f"{SITE}/unsubscribe#token=a%26b%23c"
+
+
+# --- The built pages ----------------------------------------------------------------
+
+
+@pytest.fixture
+def pages(engine: Engine, tmp_path: Path) -> TestClient:
+    """The app serving a stand-in for frontend/dist, next to a file it must not serve."""
+    (tmp_path / "secret.txt").write_text("secret")
+    dist = tmp_path / "dist"
+    (dist / "assets").mkdir(parents=True)
+    (dist / "index.html").write_text("<title>Fledge</title>")
+    (dist / "favicon.svg").write_text("<svg/>")
+    (dist / "assets" / "index-abc.js").write_text("run()")
+    app = create_app(engine, FakeMailer(), "alerts@fledge.test", SITE, pages=dist)
+    return TestClient(app, base_url=SITE)
+
+
+@pytest.mark.parametrize("path", ["/", "/sign-in", "/welcome", "/settings", "/unsubscribe"])
+def test_every_page_is_the_app_with_security_headers(pages: TestClient, path: str) -> None:
+    reply = pages.get(path)
+    assert (reply.status_code, reply.text) == (200, "<title>Fledge</title>")
+    policy = reply.headers["content-security-policy"]
+    assert "default-src 'none'" in policy and "script-src 'self';" in policy
+    assert "frame-ancestors 'none'" in policy and "unsafe" not in policy
+    assert reply.headers["cache-control"] == "no-cache"
+
+
+def test_assets_unknown_pages_and_unknown_api_addresses(pages: TestClient) -> None:
+    script = pages.get("/assets/index-abc.js")
+    assert script.text == "run()" and "javascript" in script.headers["content-type"]
+    assert pages.get("/favicon.svg").headers["content-type"] == "image/svg+xml"
+
+    unknown = pages.get("/nope")
+    assert (unknown.status_code, unknown.text) == (404, "<title>Fledge</title>")
+    api = pages.get("/api/nope")
+    assert (api.status_code, api.json()) == (404, {"detail": "Not Found"})
+    assert pages.get("/api/me").status_code == 401  # the API still answers
+
+
+@pytest.mark.parametrize("path", ["/assets/%2e%2e/%2e%2e/secret.txt", "/%2e%2e/secret.txt"])
+def test_files_outside_the_build_are_never_served(pages: TestClient, path: str) -> None:
+    reply = pages.get(path)
+    assert reply.status_code == 404
+    assert reply.text != "secret"

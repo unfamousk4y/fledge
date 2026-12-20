@@ -154,7 +154,8 @@ def test_single_alert_email() -> None:
     text, html = parts(message)
     assert "Seen 8 min after it was published" in text
     assert "https://boards.greenhouse.io/acme/jobs/1" in text
-    assert "Reply STOP to unsubscribe" in text and "Reply STOP" in html
+    page = "https://fledge.test/unsubscribe#token=tok1"
+    assert f"Unsubscribe: {page}" in text and f'<a href="{page}">Unsubscribe</a>' in html
 
 
 def test_grouped_subject_names_up_to_three_companies() -> None:

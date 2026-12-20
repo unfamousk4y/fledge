@@ -225,13 +225,18 @@ def subject_for(alerts: Sequence[PendingAlert]) -> str:
     return f"{len(alerts)} new roles: {shown}{more}"
 
 
-FOOTER = (
-    "You're getting this because you asked Fledge for internship alerts. Reply STOP to unsubscribe."
-)
+FOOTER = "You're getting this because you asked Fledge for internship alerts."
 
 
 def unsubscribe_url(base_url: str, token: str) -> str:
+    """For mail providers: a POST here turns alerts off in one click."""
     return f"{base_url}/api/unsubscribe/{token}"
+
+
+def unsubscribe_page_url(base_url: str, token: str) -> str:
+    """For people: a page with a button. As in sign-in links, the part after '#'
+    is never sent to a server, so the token stays out of logs."""
+    return f"{base_url}/unsubscribe#token={token}"
 
 
 def build_message(batch: Batch, sender: str, base_url: str) -> EmailMessage:
@@ -263,11 +268,13 @@ def build_message(batch: Batch, sender: str, base_url: str) -> EmailMessage:
         f"<{unsubscribe_url(base_url, batch.unsubscribe_token)}>, <mailto:{sender}?subject=STOP>"
     )
     message["List-Unsubscribe-Post"] = "List-Unsubscribe=One-Click"
-    message.set_content("\n\n".join(text_parts) + f"\n\n--\n{FOOTER}\n")
+    page_url = unsubscribe_page_url(base_url, batch.unsubscribe_token)
+    message.set_content("\n\n".join(text_parts) + f"\n\n--\n{FOOTER}\nUnsubscribe: {page_url}\n")
     message.add_alternative(
         "<!doctype html><html><body>"
         f"<ul>{''.join(html_parts)}</ul>"
-        f'<p style="color:#666;font-size:12px">{escape(FOOTER)}</p>'
+        f'<p style="color:#666;font-size:12px">{escape(FOOTER)} '
+        f'<a href="{escape(page_url, quote=True)}">Unsubscribe</a></p>'
         "</body></html>",
         subtype="html",
     )

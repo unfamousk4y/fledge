@@ -109,6 +109,33 @@ Settled choices for Fledge and why we made them. Add a dated entry when a decisi
 | Existing subscribers | They are already accounts (same table); answer the age question on first sign-in; their alerts keep working meanwhile | Nothing breaks; no one redoes sign-up |
 | Dependencies | Approved: `fastapi`, `uvicorn`. Tests use FastAPI's TestClient (built on httpx, which is already installed). Frontend packages are approved separately in PR 2 | Nothing installed can serve web requests |
 
+## 2026-12-20: Web pages (PR 2)
+
+| Area | Decision | Reason |
+|---|---|---|
+| Build and serving | Code in `frontend/`; Vite builds `frontend/dist` (not committed) and FastAPI serves it. In development, Vite's server on `localhost:5173` forwards `/api` to FastAPI, with `PUBLIC_BASE_URL=http://localhost:5173` | Instant page updates while developing, and the Origin check still passes |
+| Core packages | `react`, `react-dom`, `vite`, `@vitejs/plugin-react`, `typescript`. No component kit | The minimum for React + TypeScript; five small pages don't need a kit |
+| TypeScript and linting | TypeScript 6.0.3 + ESLint 10 with `typescript-eslint` and `eslint-plugin-react-hooks` | `typescript-eslint` supports only versions below 6.1, so TypeScript 7 would mean no hooks linting |
+| Navigation and API calls | No router or data library: a small path switch and a typed `fetch` wrapper in `api.ts` | About five pages; every line is readable |
+| Styling | One plain CSS file with CSS variables | No new tools, easy to review |
+| Visual direction | Playful: rounded shapes, bright colors, a bird illustration. Text and controls must still meet WCAG AA contrast | Founder's choice; suits the name and a student audience |
+| Dark mode | Follows the device setting | Expected by users; the palette lives in CSS variables |
+| Company picker | "All companies" switch (on by default); turning it off shows a searchable checkbox list | Most people want everything; search makes 48 items manageable |
+| Tests | Component tests (`vitest`, Testing Library, `user-event`, `jsdom`) plus browser tests now (Playwright with axe, an automatic accessibility checker) | Founder's choice: prove the full flow in a real browser from the start |
+| Age-gate boundary year | Keep birth year only; `this year - 13` counts as too young | Errs on the safe side; the page stays one question |
+| Unsubscribe link in emails | Every alert email gets a visible "Unsubscribe" link to our page; opening the old API link as a page redirects there. The one-click POST for mail providers stays | Clears the launch blocker for every mail app; until now a person opening the link got an error |
+| Unsubscribe page | Shows a "Turn off alerts" button, then a confirmation with Undo | Email scanners open links and some run page scripts |
+| Deleting from the unsubscribe page | Links to settings; deleting requires being signed in | A forwarded email must never be enough to delete an account |
+| Saving settings | One "Save" button, disabled while no company is chosen, with a "Saved" message | The API rejects an empty company list, which people pass through when switching from "All" to a list |
+| Browser test backend | The real API, Postgres and Mailpit, with a separate `fledge_e2e` database | Tests the real flow without touching development data or clashing with the backend tests |
+| Browsers tested | Chromium (phone and desktop sizes), Firefox and WebKit (Safari's engine) | Founder's choice: wider coverage for a longer CI run |
+| Font and bird | Nunito, served from our own site (`@fontsource-variable/nunito`); a simple bird drawn as SVG | Same look on every device, no requests to Google |
+| Supporting packages | `@types/react`, `@types/react-dom`, `@types/node`, `@eslint/js`, `globals`, `@testing-library/jest-dom` | Needed by the approved tools; none run in the visitor's browser |
+| CI | A frontend job (lint, type check, tests, build) and a browser-test job (Postgres, Mailpit, all three engines) | Same standard as the backend |
+| HTTPS in browser tests | The test site runs on `https://localhost:8443` with a certificate made for each run | Safari's engine drops `Secure` cookies on `http://localhost` (checked 2026-12-20); the cookie must stay `Secure` |
+| Firefox tests | CI only. Playwright's Firefox doesn't start on the founder's Windows PC ("mozglue" can't be loaded, cause unknown) | Linux CI still covers it |
+| Page security headers | Content Security Policy: scripts, styles, fonts and requests from our own site only; no framing | Limits the damage if someone ever manages to inject HTML |
+
 ## Open items
 - [x] Install Python 3.13 and Docker Desktop (2026-11-15). Docker Desktop must be opened once to start its engine.
 - [x] Enable the Windows "Virtual Machine Platform" feature so Docker's engine can start (done 2026-11-17).
@@ -116,8 +143,8 @@ Settled choices for Fledge and why we made them. Add a dated entry when a decisi
 - [ ] Check the licenses of the GitHub internship lists before any backfill.
 - [x] Pick an email provider after checking current free-tier limits (2026-11-24: Gmail SMTP for beta, Resend/Brevo + domain at launch).
 - [x] Create the dedicated Fledge Gmail account, turn on 2-Step Verification, create an app password and put it in `.env` (founder; first real alert delivered to the inbox 2026-11-26). Still to check: delivery to a different address.
-- [ ] **Launch blocker:** one-click unsubscribe link in every email (needs the web API).
+- [x] **Launch blocker:** one-click unsubscribe link in every email (2026-12-20: one-click header plus a visible link to the unsubscribe page).
 - [ ] At deploy: uvicorn must trust Caddy's `X-Forwarded-For` (`--forwarded-allow-ips` set to Caddy's address), or every visitor shares Caddy's IP and the per-IP sign-in limit blocks everyone.
-- [ ] Decide on the age-gate boundary year: we ask birth year only, so someone born `this year − 13` is treated as too young (they may still be 12). Asking the month for that one year would let them in.
+- [x] Decide on the age-gate boundary year (2026-12-20: keep birth year only): we ask birth year only, so someone born `this year − 13` is treated as too young (they may still be 12). Asking the month for that one year would let them in.
 - [ ] Create the Oracle Cloud account (founder; needs a card for identity verification).
 - [ ] Domain decision at launch prep.
