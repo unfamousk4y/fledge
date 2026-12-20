@@ -1,4 +1,5 @@
-"""The HTTP API (FastAPI). DECISIONS.md 2026-11-27.
+"""The website: the HTTP API (FastAPI) and the built React pages.
+DECISIONS.md 2026-11-27 and 2026-12-20.
 
     python -m fledge.web        # http://localhost:8000/docs lists every endpoint
 
@@ -22,15 +23,18 @@ import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Annotated
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, HTTPException, Request, Response
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import Engine, create_engine
 
 from fledge import auth, config
+from fledge.alerts import unsubscribe_page_url
 from fledge.mailer import Mailer, mailer_from_settings, sender_address
 from fledge.subscribers import SubscriberError
 
@@ -308,6 +312,15 @@ def unsubscribe(token: str, cfg: Cfg) -> AlertsState:
     return _set_alerts_by_token(cfg, token, on=False)
 
 
+# Some mail apps open the List-Unsubscribe link as a page instead of POSTing to
+# it. Show the page with the button; opening a link alone never changes anything.
+@router.get("/unsubscribe/{token}")
+def open_unsubscribe_page(token: str, cfg: Cfg) -> RedirectResponse:
+    # quote: the token comes from the address, so don't let it add its own URL parts.
+    page = unsubscribe_page_url(cfg.base_url, quote(token, safe=""))
+    return RedirectResponse(page, status_code=303)
+
+
 @router.post("/unsubscribe/{token}/undo", dependencies=SameOrigin)
 def undo_unsubscribe(token: str, cfg: Cfg) -> AlertsState:
     return _set_alerts_by_token(cfg, token, on=True)
@@ -333,6 +346,47 @@ def _me(account: auth.Account) -> Me:
     )
 
 
+# --- The pages --------------------------------------------------------------------
+
+# Where `npm run build` puts the React app.
+BUILT_PAGES = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+
+# Must match the switch in frontend/src/App.tsx.
+PAGE_PATHS = {"", "sign-in", "welcome", "settings", "unsubscribe"}
+
+PAGE_HEADERS = {
+    # The browser runs only scripts, styles and fonts from our own site, and
+    # other sites can't show our pages in a frame (to trick people into clicking).
+    "Content-Security-Policy": (
+        "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; "
+        "img-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; "
+        "frame-ancestors 'none'"
+    ),
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
+    # Ask for a fresh copy each time: after a deploy it names new asset files.
+    "Cache-Control": "no-cache",
+}
+
+
+def add_pages(app: FastAPI, built: Path) -> None:
+    """Serve the React app. Every page is the same index.html; the script in it
+    looks at the address and draws the right screen."""
+    app.mount("/assets", StaticFiles(directory=built / "assets"))
+
+    @app.get("/favicon.svg", include_in_schema=False)
+    def favicon() -> FileResponse:
+        return FileResponse(built / "favicon.svg")
+
+    # Added last, so it only gets addresses nothing else claimed.
+    @app.get("/{path:path}", include_in_schema=False)
+    def page(path: str) -> FileResponse:
+        if path == "api" or path.startswith("api/"):
+            raise HTTPException(404, "Not Found")
+        status = 200 if path in PAGE_PATHS else 404  # the script shows "doesn't exist"
+        return FileResponse(built / "index.html", status_code=status, headers=PAGE_HEADERS)
+
+
 # --- The app ----------------------------------------------------------------------
 
 
@@ -343,12 +397,15 @@ def create_app(
     base_url: str,
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     hash_ip: auth.IpHasher | None = None,
+    pages: Path | None = None,
 ) -> FastAPI:
     app = FastAPI(title="Fledge API", version="0.1.0")
     app.state.fledge = Settings(
         engine, mailer, sender, base_url.rstrip("/"), clock, hash_ip or auth.IpHasher()
     )
     app.include_router(router)
+    if pages is not None:
+        add_pages(app, pages)
     return app
 
 
@@ -356,11 +413,15 @@ def main() -> None:
     import uvicorn
 
     logging.basicConfig(level=logging.INFO)
+    pages = BUILT_PAGES if (BUILT_PAGES / "index.html").is_file() else None
+    if pages is None:
+        log.warning("serving the API only: no built pages (run `npm run build` in frontend/)")
     app = create_app(
         create_engine(config.database_url()),
         mailer_from_settings(),
         sender_address(),
         config.public_base_url(),
+        pages=pages,
     )
     # 127.0.0.1 only: reachable from this computer, not the network.
     uvicorn.run(app, host="127.0.0.1", port=8000)
